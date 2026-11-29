@@ -5,12 +5,10 @@ import UIKit
 
 /// What a conversation tells its voice call (`SessionModel.callListener`).
 enum CallSignal {
-    case turnStarted(Int)
-    case admitted(String)
-    case text(String, turn: Int, step: Int)
-    case farewell(turn: Int, step: Int, toolCallId: String, suppliesSpeech: Bool)
-    case farewellSpeech(CallFarewell.Speech, turn: Int, step: Int)
-    case turnEnded(turn: Int, completed: Bool, failed: Bool)
+    case turnStarted
+    /// A piece of the answer's text, as the model writes it.
+    case text(String)
+    case turnEnded(failed: Bool)
 }
 
 /// The voices a call can speak in: Volcengine's 豆包语音合成模型 2.0 voices that suit a
@@ -247,16 +245,15 @@ final class VoiceCall {
     /// The reply being spoken (`CallSynthesizer`), and whether all of it has been made.
     @ObservationIgnored private var reply: Int?
     @ObservationIgnored private var replyMade = false
-    // Buffer tags never repeat in this call, even after an interrupted reply is flushed.
-    @ObservationIgnored private var nextBuffer = 0
-    @ObservationIgnored private var unheard = Set<Int>()
-    @ObservationIgnored private var farewell = CallFarewell()
-    @ObservationIgnored private var observedTurn: Int?
-    private static var reportRevision = 0
+    /// Sentences of the reply in the order they are made, with their sound still to be heard.
+    @ObservationIgnored private var sentence = 0
+    @ObservationIgnored private var unheard: [Int: Int] = [:]
     /// The conversation so far, for recognition's context.
     @ObservationIgnored private var lastUserText = ""
     @ObservationIgnored private var replyText = ""
     @ObservationIgnored private var speakable = SpeakableStream()
+    /// The model asked to hang up (`end-call`).
+    @ObservationIgnored private var farewell = CallFarewell()
 
     init(sessionId: String, botId: String?, title: String, app: AppModel) {
         self.sessionId = sessionId
@@ -273,7 +270,6 @@ final class VoiceCall {
     // MARK: Start and end
 
     func start() async {
-        guard !ended else { return }
         guard let credential = VolcSpeech.shared.credential else {
             fail(CallError.noKey.localizedDescription)
             return
@@ -292,8 +288,6 @@ final class VoiceCall {
         session.callListener = { [weak self] signal in self?.conversation(signal) }
         lastUserText = session.items.lastUserText ?? ""
         replyText = session.items.lastAssistantText ?? ""
-        await report(active: true).value
-        guard !ended else { return }
         renew()
 
         let recognizer = CallRecognizer(credential: credential)
@@ -354,6 +348,30 @@ final class VoiceCall {
         CallCenter.shared.finished(self)
     }
 
+    /// The model said goodbye and ran `end-call` (`CallHangUpProvider`): the call ends once what
+    /// she is saying has been heard, and nothing it writes after is spoken.
+    func endAfterSpeaking() {
+        guard !ended else { return }
+        log("asked to hang up after speaking")
+        guard farewell.ask(speaking: reply != nil) else {
+            // Nothing more of the answer is said: its speech ends with the goodbye.
+            if let reply, inTurn { synthesizer?.end(reply: reply) }
+            return
+        }
+        hangUpAfterGoodbye()
+    }
+
+    /// Her goodbye has been heard: the call ends as if she put the phone down, and so does the
+    /// rest of the turn.
+    private func hangUpAfterGoodbye() {
+        log("goodbye heard: hanging up")
+        if let session, session.running { Task { await session.cancel() } }
+        let reason = String(localized: "对方已挂断")
+        endReason = reason
+        app.showToast(reason)
+        hangUp()
+    }
+
     private func fail(_ message: String) {
         guard !ended else { return }
         log("failed: \(message)")
@@ -372,7 +390,6 @@ final class VoiceCall {
     }
 
     private func teardown() {
-        farewell.cancel()
         levels.stopSampling()
         recognizer?.stop()
         recognizer = nil
@@ -566,7 +583,8 @@ final class VoiceCall {
             let id = synthesizer.begin()
             reply = id
             replyMade = false
-            unheard.removeAll()
+            sentence = 0
+            unheard = [:]
             synthesizer.say(String(localized: "还在吗？没声音的话我先挂了"), reply: id)
             synthesizer.end(reply: id)
         }
@@ -587,25 +605,23 @@ final class VoiceCall {
     private func renew() {
         renewal = Task { [weak self] in
             while !Task.isCancelled {
+                self?.report(active: true)
                 try? await Task.sleep(for: .seconds(30))
-                guard !Task.isCancelled, let self, !self.ended else { return }
-                await self.report(active: true).value
             }
         }
     }
 
-    @discardableResult
-    private func report(active: Bool) -> Task<Void, Never> {
-        Self.reportRevision += 1
+    private func report(active: Bool) {
         let client = app.client
-        var request = client.request(client.origin.appendingPathComponent("api/ios-call/state"))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "sessionId": sessionId, "active": active, "callId": farewell.callId, "revision": Self.reportRevision,
-        ])
-        request.timeoutInterval = 5
-        return Task { _ = try? await client.session.data(for: request) }
+        let sessionId = sessionId
+        Task.detached {
+            var request = client.request(client.origin.appendingPathComponent("api/ios-call/state"))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "content-type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: ["sessionId": sessionId, "active": active])
+            request.timeoutInterval = 10
+            _ = try? await client.session.data(for: request)
+        }
     }
 
     // MARK: Hearing the user
@@ -648,9 +664,9 @@ final class VoiceCall {
     /// The user talks over the answer, or while it is being worked on: it stops, and so does the
     /// turn. What they said comes next.
     private func interrupt() {
-        farewell.cancel()
         guard phase == .speaking || phase == .thinking else { return }
         log("interrupted while \(phase)")
+        farewell.cancel()
         stopSpeaking()
         if inTurn || armed, let session, session.running {
             Task { await session.cancel() }
@@ -683,7 +699,7 @@ final class VoiceCall {
         if let reply { synthesizer?.cancel(reply: reply) }
         reply = nil
         audio?.flush()
-        unheard.removeAll()
+        unheard = [:]
         levels.output = 0
     }
 
@@ -695,7 +711,7 @@ final class VoiceCall {
         phase = .thinking
         // Sent like a message typed into the conversation (its bubble shows at once); while the
         // stopped turn winds down it waits in the queue.
-        session.composer.send(prompt: text, requestId: farewell.newRequest())
+        session.composer.send(prompt: text)
         recognizer?.setContext(context())
         watchdog?.cancel()
         watchdog = Task { [weak self] in
@@ -712,32 +728,33 @@ final class VoiceCall {
     private func conversation(_ signal: CallSignal) {
         guard !ended else { return }
         switch signal {
-        case .turnStarted(let turn):
-            observedTurn = turn
-        case .admitted(let id):
-            guard armed, let turn = observedTurn, farewell.admit(id, turn: turn) else { return }
+        case .turnStarted:
+            guard armed else { return }
             log("turn started")
             armed = false
             inTurn = true
             speakable = SpeakableStream()
             watchdog?.cancel()
-        case .text(let text, let turn, let step):
-            guard inTurn, farewell.turn == turn else { return }
-            speak(text, step: step)
-        case .farewell(let turn, let step, let toolCallId, let suppliesSpeech):
-            farewell.proposed(turn: turn, step: step, toolCallId: toolCallId, suppliesSpeech: suppliesSpeech)
-        case .farewellSpeech(let speech, let turn, let step):
-            guard inTurn, farewell.accept(speech, turn: turn, step: step) else { return }
-            if !replyText.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(speech.text) {
-                speak(speech.text, step: step)
+        case .text(let text):
+            guard inTurn, !farewell.asked, let synthesizer else { return }
+            // Code is for reading, not for hearing: a fenced block stays in the conversation only.
+            let spoken = speakable.take(text)
+            guard !spoken.isEmpty else { return }
+            if reply == nil {
+                reply = synthesizer.begin()
+                replyMade = false
+                sentence = 0
+                unheard = [:]
             }
-        case .turnEnded(let turn, let completed, let failed):
-            guard inTurn, farewell.turn == turn else { return }
-            farewell.ended(turn: turn, successfully: completed)
+            replyText += spoken
+            synthesizer.say(spoken, reply: reply!)
+        case .turnEnded(let failed):
+            guard inTurn else { return }
             log("turn ended, failed: \(failed), spoken: \(reply != nil)")
             inTurn = false
             if let reply {
-                synthesizer?.end(reply: reply)
+                // Asked to hang up, it was ended then.
+                if !farewell.asked { synthesizer?.end(reply: reply) }
             } else {
                 phase = .listening
                 if failed { show(.problem(String(localized: "这一轮出错了，详情在对话里"))) }
@@ -748,31 +765,17 @@ final class VoiceCall {
 
     // MARK: Speaking
 
-    private func speak(_ text: String, step: Int) {
-        guard let synthesizer else { return }
-        let spoken = speakable.take(text)
-        guard !spoken.isEmpty else { return }
-        if !spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { farewell.spoke(step: step) }
-        if reply == nil {
-            reply = synthesizer.begin()
-            replyMade = false
-            unheard.removeAll()
-        }
-        replyText += spoken
-        synthesizer.say(spoken, reply: reply!)
-    }
-
     private func synthesized(_ event: CallSynthesizer.Event) {
         guard !ended else { return }
         switch event {
-        case .sentenceStart:
-            break
+        case .sentenceStart(let id):
+            guard id == reply else { return }
+            sentence += 1
         case .audio(let id, let pcm):
             guard id == reply, let audio else { return }
-            guard !pcm.isEmpty else { return }
-            nextBuffer += 1
-            unheard.insert(nextBuffer)
-            audio.play(pcm, tag: nextBuffer)
+            let tag = sentence
+            unheard[tag, default: 0] += 1
+            audio.play(pcm, tag: tag)
             if phase != .speaking {
                 log("speaking")
                 phase = .speaking
@@ -782,7 +785,7 @@ final class VoiceCall {
         case .finished(let id):
             guard id == reply else { return }
             replyMade = true
-            if unheard.isEmpty { doneSpeaking() }
+            if unheard.values.allSatisfy({ $0 == 0 }) { doneSpeaking() }
         case .failed(let id, let error):
             log("synthesis failed (\(String(describing: id))): \(error.localizedDescription)")
             if error as? CallError == .synthesisRefused {
@@ -791,55 +794,33 @@ final class VoiceCall {
             }
             show(.problem(String(localized: "语音合成出错：\(error.localizedDescription)")))
             if id == nil || id == reply {
-                farewell.failedToSpeak()
                 reply = nil
-                if unheard.isEmpty && !inTurn { phase = .listening }
+                // Nothing more of the goodbye will be heard.
+                if farewell.asked {
+                    hangUpAfterGoodbye()
+                    return
+                }
+                if unheard.values.allSatisfy({ $0 == 0 }) && !inTurn { phase = .listening }
             }
         }
     }
 
     private func played(_ tag: Int) {
         levels.lastSound = Date()
-        guard reply != nil, unheard.remove(tag) != nil else { return }
-        farewell.playedAudio()
-        if replyMade, unheard.isEmpty { doneSpeaking() }
+        guard reply != nil, let count = unheard[tag] else { return }
+        unheard[tag] = max(count - 1, 0)
+        if replyMade, unheard.values.allSatisfy({ $0 == 0 }) { doneSpeaking() }
     }
 
     private func doneSpeaking() {
         log("done speaking")
         reply = nil
         levels.output = 0
-        if !inTurn && !armed { phase = .listening }
-        if let action = farewell.ready(in: observedTurn) { Task { await finishFarewell(action) } }
-    }
-
-    /// A committed tool call is only a proposal. The engine issues its receipt after actual,
-    /// successful execution. Speech or a new call can still supersede it during this lookup.
-    private func finishFarewell(_ action: CallFarewell.Action) async {
-        guard !ended, farewell.ready(in: observedTurn) == action else { return }
-        let client = app.client
-        var request = client.request(client.origin.appendingPathComponent("api/ios-call/farewell"))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "sessionId": sessionId, "callId": farewell.callId, "requestId": action.requestId,
-            "turn": action.turn, "step": action.step, "toolCallId": action.toolCallId,
-        ])
-        request.timeoutInterval = 10
-        log("checking farewell receipt for turn \(action.turn), step \(action.step)")
-        let response = try? await client.session.data(for: request)
-        let confirmed = response.flatMap { try? JSON.parse($0.0) }?["confirmed"].bool == true
-        guard !ended, farewell.ready(in: observedTurn) == action else {
-            log("discarded superseded farewell receipt (confirmed: \(confirmed))")
+        if farewell.asked {
+            hangUpAfterGoodbye()
             return
         }
-        farewell.cancel()
-        guard confirmed else { return }
-        log("farewell played; remote hangup")
-        let reason = String(localized: "对方已挂断")
-        endReason = reason
-        app.showToast(reason)
-        hangUp()
+        if !inTurn && !armed { phase = .listening }
     }
 
     // MARK: Helpers

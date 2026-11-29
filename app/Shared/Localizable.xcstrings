@@ -11061,6 +11061,40 @@
         }
       }
     },
+    "挂断通话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "End call"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Colgar la llamada"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通話を終了"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "통화 종료"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "掛斷通話"
+          }
+        }
+      }
+    },
     "按下面的步骤装上，装好后这里会自动更新。" : {
       "localizations" : {
         "en" : {
@@ -17845,6 +17879,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "語音辨識 %lld 秒"
+          }
+        }
+      }
+    },
+    "语音通话里，智能体说完道别后挂断电话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On a voice call, the agent hangs up after saying goodbye"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En una llamada de voz, el agente cuelga después de despedirse"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音声通話で、エージェントがお別れを言ってから電話を切ります"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "음성 통화에서 에이전트가 작별 인사를 한 뒤 전화를 끊어요"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "語音通話中，AI 代理說完道別後掛斷電話"
           }
         }
       }
