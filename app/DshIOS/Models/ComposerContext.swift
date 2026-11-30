@@ -59,10 +59,13 @@ final class ComposerContext {
         }
     }
 
-    func loadCatalog(_ model: SessionModel) async {
+    func loadCatalog(_ model: SessionModel) async { await loadCatalog(client: model.client) }
+
+    /// The catalog without a conversation: 模型设置's default-model list reads only this.
+    func loadCatalog(client: EngineClient) async {
         catalogLoading = true
         defer { catalogLoading = false }
-        guard let value = try? await model.client.call("session/modelCatalog") else { return }
+        guard let value = try? await client.call("session/modelCatalog") else { return }
         catalogLoaded = true
         if let provider = value["default"]["provider"].string, let id = value["default"]["model"].string {
             catalogDefault = (provider, id, value["default"]["reasoningEffort"].string)
@@ -108,12 +111,13 @@ final class ComposerContext {
         }
     }
 
-    /// The account, Fish Pocket and official providers first; the others keep their catalog order.
+    /// Fish Pocket first (people who bought credits look for it here), then the DeepSeek account and
+    /// official providers; the others keep their catalog order.
     static func ordered(_ groups: [ModelGroup]) -> [ModelGroup] {
         func rank(_ id: String) -> Int {
             switch id {
-            case "deepseek-account": 0
-            case FishPocketAPI.provider: 1
+            case FishPocketAPI.provider: 0
+            case "deepseek-account": 1
             case "deepseek-official": 2
             default: 3
             }
@@ -182,11 +186,10 @@ final class ComposerContext {
         return currentChoice(model)?.name ?? selection.model
     }
 
-    /// The reasoning level in force, named as the catalog names it; nil when the model has none.
-    func effortName(_ model: SessionModel) -> String? {
-        guard let choice = currentChoice(model), !choice.reasoningEfforts.isEmpty,
-              let current = selection(model)?.effort ?? choice.defaultEffort else { return nil }
-        return choice.reasoningEfforts.first { $0.id == current }?.name
+    /// The line (provider) the next turn goes through, as the model list names it; nil before the catalog knows it.
+    func lineName(_ model: SessionModel) -> String? {
+        guard let provider = selection(model)?.provider else { return nil }
+        return catalog.first { $0.id == provider }?.name
     }
 
     /// 「思考」maps to the adapter's `off` level and the model's default level.
