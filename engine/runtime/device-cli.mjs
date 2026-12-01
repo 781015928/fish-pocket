@@ -14,7 +14,7 @@ const summary = text => (/^[\s\S]*?[.!?](?=\s|$)/.exec(text)?.[0] ?? text).repla
 /** One line per capability, with its actions, so one `device --help` is enough to pick and call one. */
 function overview(definitions) {
   return [
-    'device <capability> [action] [--flag value]…  (flags are the parameter names; device <capability> --help lists them)',
+    'device <capability> [action] [--flag value]…  (flags are the parameter names; one device <capability> --help lists them for every action)',
     ...[...definitions].sort((a, b) => a.name.localeCompare(b.name)).map(def => {
       const actions = def.parameters.properties.action?.enum;
       return '  ' + def.name + (actions ? ' ' + actions.join('|') : '') + ' — ' + summary(def.description);
@@ -27,6 +27,7 @@ function capabilityHelp(definition) {
   return [definition.description, ...(action ? ['Actions: ' + action.enum.join(', ')] : []), ...optionHelp(properties)].join('\n');
 }
 
+
 export function parseDeviceCommand(argv, definitions) {
   const help = argv[0] === 'help';
   const [name, ...rest] = help ? argv.slice(1) : argv;
@@ -36,7 +37,7 @@ export function parseDeviceCommand(argv, definitions) {
   const { action, ...properties } = definition.parameters.properties;
   const required = (definition.parameters.required ?? []).filter(key => key !== 'action');
   const op = action ? rest[0] : undefined;
-  if (help || rest[0] === '--help' || (action && (!op || rest[1] === '--help'))) return { help: capabilityHelp(definition) };
+  if (help || rest[0] === '--help' || (action && (!op || rest[1] === '--help'))) return { help: capabilityHelp(definition), helpFor: name };
   // A wrong call answers with the usage, so the next attempt needs no separate --help.
   try {
     if (op && !action.enum.includes(op)) throw new Error(name + ' action must be one of ' + action.enum.join(', '));
@@ -51,6 +52,13 @@ export function deviceCommand(defineCommand) {
   return nativeCommand(defineCommand, 'device', async (argv, shell) => {
     const owner = actionCaller();
     const parsed = parseDeviceCommand(argv, deviceDefinitions(owner.tools, owner.agent));
+    if (parsed.helpFor !== undefined) {
+      // `device calendar --help; device calendar list --help` in one command line: one page covers
+      // every action, so the second time says so instead of printing it again.
+      owner.helped ??= new Set();
+      if (owner.helped.has(parsed.helpFor)) return '(same as the device ' + parsed.helpFor + ' help above: it covers every action)';
+      owner.helped.add(parsed.helpFor);
+    }
     if (parsed.help !== undefined) return parsed.help;
     const { name, args } = parsed;
     // These native operations take engine file paths, not the shell's virtual CWD.

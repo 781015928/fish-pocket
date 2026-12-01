@@ -23,8 +23,11 @@ test('the catalog description routes plugin work and iCTRL discovery here', () =
   assert.match(description, /\biCTRL\b/);
 });
 
-test('the catalog description names the device command, which is how the model learns it exists', () => {
-  assert.match(/^description: (.+)$/m.exec(text)[1], /`device --help`/);
+test('device work goes to the small device skill, not to this one', () => {
+  // Loading this page (about 20,000 characters) to run one `device` command costs more than the
+  // command saves; the catalog description stays about the shell.
+  assert.doesNotMatch(/^description: (.+)$/m.exec(text)[1], /\bdevice\b/);
+  assert.match(/## Device capabilities\n([\s\S]*?)\n## /.exec(text)[1], /load the `device` skill/);
 });
 
 test('every command listed as existing exists', () => {

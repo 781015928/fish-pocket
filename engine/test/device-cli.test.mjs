@@ -143,6 +143,21 @@ test('a foreground bash screenshot returns the approved image on the outer tool 
   } finally { toolSet.dispose(); }
 });
 
+test('one command line prints a capability help once, however many of its actions it asks about', async t => {
+  const { ctx, tools, makeAgent } = await setup(t);
+  registerDeviceTools(ctx, [TOOLS.calendar]);
+  const agent = makeAgent('a');
+  const owner = { agent, agents: { get: () => agent }, tools, signal };
+  const [first, second] = await withActionCaller(owner, async () => [
+    await command(['calendar', '--help'], { signal }),
+    await command(['calendar', 'list', '--help'], { signal }),
+  ]);
+  assert.match(first.stdout, /--all-day/);
+  assert.match(second.stdout, /same as the device calendar help above/);
+  const later = await withActionCaller({ agent, agents: owner.agents, tools, signal }, () => command(['calendar', 'list', '--help'], { signal }));
+  assert.match(later.stdout, /--all-day/, 'a later command line gets the whole page again');
+});
+
 test('disposing another engine keeps shared static device definitions available', async t => {
   const first = await setup(t), second = await setup(t);
   const plugin = await first.ctx.plugin({ inject: ['tools'], apply: c => registerDeviceTools(c, [TOOLS.calendar]) });

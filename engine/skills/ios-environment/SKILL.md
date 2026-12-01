@@ -1,6 +1,6 @@
 ---
 name: ios-environment
-description: This session runs inside an iOS app, not on a desktop, and many commands do not exist. The phone's own services (calendar, reminders, contacts, photos, location, maps, music, health, HomeKit, files, alarms, weather) are the `device` command in bash; `device --help` lists them. Load this skill before relying on a shell command you are unsure of, when one fails, before DSH plugin work (plugins get no UI here), and before operating another app or answering about iCTRL.
+description: This session runs inside an iOS app, not on a desktop, and many commands do not exist. Load this skill before relying on a shell command you are unsure of, whenever one fails or behaves unexpectedly, before writing or changing a DSH plugin, because the app's native interface does not run a plugin's browser code, so plugins here get no UI, and before operating another app on this phone or answering whether you can use iCTRL.
 ---
 
 # Working on iOS
@@ -23,7 +23,7 @@ Anything not listed here should be assumed missing.
 - **Development:** `git node pnpm pnpx`
 - **Video and audio:** `ffmpeg ffprobe` (see the Video and audio section below)
 - **Voice calls:** `end-call` (no arguments) ends the current call once the goodbye you said before it has been heard. Follow the live call's instructions.
-- **Phone capabilities:** `device` (calendar, photos, notifications and other system services)
+- **Phone capabilities:** `device` (calendar, photos, location and other system services; the `device` skill says how)
 - **Workbench browser:** `browser` (load the browser-cli skill for usage)
 - **Links:** `open xdg-open` hand a URL to the phone, so code that opens the system browser (a plugin's sign-in, a CLI's docs link) works. URLs only, the same schemes as device open_url; a file path fails.
 - **Shell:** `bash sh env printenv which type command date sleep timeout time xargs yes true false expr whoami hostname pwd history alias unalias clear help`
@@ -160,13 +160,7 @@ Services the user has connected under 连接器 (Connectors) on the app's 探索
 
 ## Device capabilities
 
-The phone's own services are one shell command: `device <capability> [action] [--flag value]`. `device --help` lists every capability with its actions; `device <capability> --help` gives its flags, and a wrong call prints them too. Arrays and objects are quoted JSON (`--ids '["a","b"]'`). Local notifications are the `notify` tool, not a `device` capability: it is the answer to "remind me in 20 minutes", and alerts the user with the app closed. Which capability fits which request, what each returns and what is not built: `references/device-capabilities.md`.
-
-Three rules hold even before you read it:
-
-- A capability that needs permission starts switched off, and calling it does not turn it on. It comes back refused; tell the user they can switch it on under 本机能力 (Device capabilities) in 连接器 (Connectors) on the app's 探索 (Explore) tab (in the sidebar on an iPad before iOS 18), and stop.
-- A write just happens by default, with no confirmation, and the user can see it afterwards. Say which item you are about to delete before you delete it.
-- They are for you, not for plugins: do not build a plugin on them, and do not offer to.
+The phone's own services (calendar, Reminders, photos, location, Apple Health, HomeKit and more) are the `device` shell command: load the `device` skill before the first one in a conversation. Local notifications are the `notify` tool. They are for you, not for plugins: do not build a plugin on them, and do not offer to.
 
 ## Voice messages
 
