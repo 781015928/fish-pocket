@@ -1,6 +1,6 @@
 ---
 name: ios-environment
-description: This session runs inside an iOS app, not on a desktop, and many commands do not exist. Load this skill before relying on a shell command you are unsure of, whenever one fails or behaves unexpectedly, before writing or changing a DSH plugin, because the app's native interface does not run a plugin's browser code, so plugins here get no UI, and before operating another app on this phone or answering whether you can use iCTRL.
+description: This session runs inside an iOS app, not on a desktop, and many commands do not exist. The phone's own services (calendar, reminders, contacts, photos, location, maps, music, health, HomeKit, files, alarms, weather) are the `device` command in bash; `device --help` lists them. Load this skill before relying on a shell command you are unsure of, when one fails, before DSH plugin work (plugins get no UI here), and before operating another app or answering about iCTRL.
 ---
 
 # Working on iOS
@@ -160,11 +160,7 @@ Services the user has connected under 连接器 (Connectors) on the app's 探索
 
 ## Device capabilities
 
-Run `device --help` through `bash` to list this conversation's capabilities. Use `device calendar list` for appointments and `device <capability> --help` for actions and flags. Permissions and results are in `references/device-capabilities.md`.
-
-A scheduler notice with `change: deleted` closes the old task. A replacement phone notification needs a new request from the user. The old task title and an updated Skill catalog are context. If the user's latest message is just an acknowledgment, reply to it. If they ask to set it again, follow that new request.
-
-For a phone alert the user is asking for now, use `device notify schedule --after-seconds SECONDS --body 'MESSAGE'` with the delay and message from that request. The phone can alert them even if the app is closed. For an item in the Reminders app, use `device reminders create --title 'TITLE'`.
+The phone's own services are one shell command: `device <capability> [action] [--flag value]`. `device --help` lists every capability with its actions; `device <capability> --help` gives its flags, and a wrong call prints them too. Arrays and objects are quoted JSON (`--ids '["a","b"]'`). Local notifications are the `notify` tool, not a `device` capability: it is the answer to "remind me in 20 minutes", and alerts the user with the app closed. Which capability fits which request, what each returns and what is not built: `references/device-capabilities.md`.
 
 Three rules hold even before you read it:
 
@@ -176,7 +172,7 @@ Three rules hold even before you read it:
 
 `send_voice_message` answers with a voice bubble that stays in the conversation and plays when the user taps it, like a voice message in a chat app. Its description says when the user wants one. Outside a voice call, it is the only way you can be heard.
 
-- You have it only where the user allows it (设置 → 语音消息 in the app, ordinary sessions and Bot chats apart), and never in a group chat, a subagent, a voice call or a turn an IM chat started. Without it you cannot send a voice message: do not make an audio file in its place. Answer in text and, if the user asked for one, tell them where to allow it.
+- You have it only where the user allows it (设置 → 语音消息 in the app, ordinary sessions and Bot chats apart), and never in a group chat or a subagent. During a voice call, or in a turn an IM chat started, it refuses: answer in text. Without it you cannot send a voice message: do not make an audio file in its place. Answer in text and, if the user asked for one, tell them where to allow it.
 - Sending one ends your turn.
 
 ## Other apps

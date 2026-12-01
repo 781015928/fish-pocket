@@ -23,16 +23,8 @@ test('the catalog description routes plugin work and iCTRL discovery here', () =
   assert.match(description, /\biCTRL\b/);
 });
 
-test('the skill catalog distinguishes phone notifications from scheduled agent work', () => {
-  const description = /^description: (.+)$/m.exec(text)[1];
-  assert.match(description, /device notify schedule --after-seconds/);
-  assert.match(description, /schedule_create/);
-});
-
-test('the loaded skill leaves the notification delay and message to the current request', () => {
-  const section = /## Device capabilities\n([\s\S]*?)\n## /.exec(text)[1];
-  const examples = [...section.matchAll(/`device notify schedule ([^`]+)`/g)].map(match => match[1]);
-  assert.deepEqual(examples, ["--after-seconds SECONDS --body 'MESSAGE'"]);
+test('the catalog description names the device command, which is how the model learns it exists', () => {
+  assert.match(/^description: (.+)$/m.exec(text)[1], /`device --help`/);
 });
 
 test('every command listed as existing exists', () => {

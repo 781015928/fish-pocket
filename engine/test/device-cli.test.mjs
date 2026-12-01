@@ -72,6 +72,17 @@ test('device CLI accepts every original device action and its native schema type
   assert.throws(() => parse('bash', '--help'), /unavailable/);
 });
 
+test('one device --help is enough to pick a capability and an action, and a wrong call shows the usage', () => {
+  const parse = (...argv) => parseDeviceCommand(argv, definitions);
+  const overview = parse('--help').help;
+  assert.match(overview, /^ {2}calendar list\|calendars\|create\|update\|delete — The calendar on this device/m);
+  assert.match(overview, /^ {2}device_info — /m, 'a capability without actions has no action list');
+  assert.throws(() => parse('calendar', 'list', '--bogus', '1'), (error) => /Unexpected argument --bogus/.test(error.message)
+    && /Usage:\n[\s\S]*--from/.test(error.message));
+  assert.throws(() => parse('calendar', 'lst'), /action must be one of[\s\S]*Usage:/);
+  assert.throws(() => parse('calender', 'list'), /unavailable in this conversation[\s\S]*calendar list\|/);
+});
+
 test('first and fifth device calls and a restored agent keep the original model tool set', async t => {
   const { ctx, tools, makeAgent, resolve, run } = await setup(t);
   const a = makeAgent('a'), b = makeAgent('b');

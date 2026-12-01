@@ -1,6 +1,6 @@
 # Device capabilities
 
-Use the built-in shell command `device <capability> [action] [flags]`. Run `device --help` for available capabilities and `device <capability> --help` for its actions, parameters and types. Pass arrays as quoted JSON, for example `device files export --paths '["/path/to/file"]'`.
+Use the built-in shell command `device <capability> [action] [--flag value]`. Run `device --help` for available capabilities and `device <capability> --help` for its actions, parameters and types. Pass arrays as quoted JSON, for example `device files export --paths '["/path/to/file"]'`. `notify` is the one exception: it is a tool of its own, not under `device`.
 
 | Capability | What it does | Worth knowing |
 |---|---|---|

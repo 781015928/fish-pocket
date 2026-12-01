@@ -1,5 +1,19 @@
+// The model's tool list stays the same for a whole conversation: it heads every request, and
+// any change there makes the provider read the whole conversation again uncached. So the phone's
+// capabilities are not tools the model sees. They are one fixed command each, `device` and
+// `browser`, run through `bash`, whose help comes from these same definitions. Each command call
+// resolves the definition for that one call and runs it through DSH's own pipeline (approval,
+// write confirmation, audit), so nothing about how a capability runs changes.
+//
+// The exception is a small capability the model needs at the moment it decides what to do, where
+// a tool it can see would otherwise win: "remind me in 20 minutes" goes to the scheduler's
+// `schedule_create` unless `notify` is in the list beside it. Those stay ordinary tools, always
+// listed, which keeps the list fixed all the same.
 import { randomUUID } from 'node:crypto';
 import { withActionCaller } from '../../runtime/action-command.mjs';
+
+/** Capabilities listed as ordinary tools rather than behind `device`. */
+export const LISTED = new Set(['notify']);
 
 // A selection belongs to one tools.resolve() lookup, including concurrent calls from the same agent.
 const selected = new WeakMap();
@@ -9,6 +23,10 @@ export function registerDeviceTools(ctx, definitions) {
   if (!definitions.length) return;
   const { tools } = ctx;
   for (const definition of definitions) {
+    if (LISTED.has(definition.name)) {
+      ctx.effect(() => tools.register(definition), 'ios-native ' + definition.name + ' tool');
+      continue;
+    }
     ctx.effect(() => {
       const off = tools.register(definition, { when: step => selected.get(step) === definition });
       devices.set(definition, (devices.get(definition) ?? 0) + 1);
