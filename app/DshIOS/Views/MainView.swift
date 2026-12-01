@@ -12,7 +12,7 @@ struct MainView: View {
     /// The phone's tabs.
     enum HomeTab: Hashable { case sessions, bot, explore }
 
-    enum Sheet: String, Identifiable { case settings, modelSettings, plugins, store, schedules, signIn, cordis, share, watch, capabilities, connectors, phoneControl, remote, fishPocket, deepSeekAccount, miniApps, imageGen, shortcuts, callDial; var id: String { rawValue } }
+    enum Sheet: String, Identifiable { case settings, modelSettings, plugins, store, schedules, signIn, cordis, share, watch, capabilities, connectors, phoneControl, remote, fishPocket, deepSeekAccount, miniApps, imageGen, shortcuts, callDial, dataExport; var id: String { rawValue } }
 
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -487,11 +487,23 @@ struct MainView: View {
         remember(workspaceOf: id)
         launchedUnderBot = false
         tab = .sessions
-        if sessionsPath.last != .session(id) { sessionsPath = [.session(id)] }
+        guard sessionsPath.last != .session(id) else { return }
+        guard !sessionsPath.isEmpty else {
+            sessionsPath = [.session(id)]
+            return
+        }
+        // Over a conversation (新会话 in its bar), swapping the stack's one page for another in place
+        // leaves the old page on screen on a device: the new one showed only when something else
+        // redrew, half a minute later. A push always shows, so push it, then drop what is under it.
+        sessionsPath.append(.session(id))
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(700))
+            if sessionsPath.last == .session(id), sessionsPath.count > 1 { sessionsPath = [.session(id)] }
+        }
     }
 
     #if DEBUG
-    /// Screenshots and UI checks: `simctl launch … -dshOpen drawer|workbench|approval|question|timeline|settings|modelsettings|imagegen|plugins|store|schedules|signin|support|share|watch|connectors|whatsnew|capabilities|phonecontrol|shortcuts|remote|start|fishpocket|credits|topup|miniapps|miniapp`.
+    /// Screenshots and UI checks: `simctl launch … -dshOpen drawer|workbench|approval|question|timeline|settings|modelsettings|imagegen|plugins|store|schedules|signin|support|share|watch|connectors|whatsnew|capabilities|phonecontrol|shortcuts|remote|start|fishpocket|credits|topup|miniapps|miniapp|export`.
     /// `miniapp` opens the tool `-dshApp <id>` names.
     /// The conversation takes `workbench|filesearch|approval|question|timeline` itself; `filesearch` is the workbench's
     /// file search, with `-dshQuery <text>` to start it on a search.
@@ -517,6 +529,8 @@ struct MainView: View {
         case "start": Task { await openCredentials(.start) }
         // `credits` goes on to 积分明细 (FishPocketPage pushes it when it sees the argument).
         case "fishpocket", "credits": sheet = .fishPocket
+        // 设置 → 导出 Bot; `-dshExportGo YES` exports every Bot at once.
+        case "export": sheet = .dataExport
         case "topup": app.fishPocket.quotaPrompt = true
         case "miniapps": openMiniApps()
         case "miniapp": MiniAppPresenter.open(UserDefaults.standard.string(forKey: "dshApp") ?? "")
@@ -566,6 +580,7 @@ struct MainView: View {
         // 探索 → 模型设置 → 生图, opened straight from a failed image in a conversation.
         case .imageGen: SheetStack { ImageGenSettingsPage() }.settingsStyle()
         case .shortcuts: SheetStack { ShortcutsGuidePage() }
+        case .dataExport: SheetStack { DataExportPage() }.environment(\.systemLists, true)
         }
     }
 
