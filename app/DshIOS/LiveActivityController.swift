@@ -118,6 +118,7 @@ final class LiveActivityController {
     private func apply(_ next: State?) {
         wanted = next
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            app?.remote.releaseFollowingForActivity()
             NSLog("[live-activity] disabled in Settings")
             return
         }
@@ -140,6 +141,7 @@ final class LiveActivityController {
         pendingFinish?.cancel()
         pendingFinish = nil
         if let activity, activity.activityState == .active {
+            app?.remote.keepFollowingForActivity()
             next.startedAt = last?.startedAt ?? next.startedAt
             guard next != last else { return }
             // A new step of the same session waits its turn; anything else goes at once.
@@ -188,6 +190,7 @@ final class LiveActivityController {
         state.startedAt = runStartedAt ?? state.startedAt
         do {
             activity = try Activity.request(attributes: DshActivityAttributes(), content: ActivityContent(state: state, staleDate: nil))
+            app?.remote.keepFollowingForActivity()
             last = state
             lastSent = .now
         } catch {
@@ -195,6 +198,7 @@ final class LiveActivityController {
             NSLog("[live-activity] not started: %@", String(describing: error))
             activity = nil
             last = nil
+            app?.remote.releaseFollowingForActivity()
         }
     }
 
@@ -208,6 +212,7 @@ final class LiveActivityController {
             apply(next)
             return
         }
+        defer { app?.remote.releaseFollowingForActivity() }
         self.activity = nil
         last = nil
         state.phase = .done
@@ -223,7 +228,7 @@ final class LiveActivityController {
             if next == nil, let app {
                 // Confirm the focused session is still present and idle, even if it went off the list.
                 let idle = if let remote = RemoteStore.sessionId(of: state.sessionId) {
-                    app.remote.sessions[remote]?.status == .idle
+                    app.remote.connected && app.remote.sessions[remote]?.status == .idle
                 } else {
                     app.sessions[state.sessionId]?.running == false
                 }

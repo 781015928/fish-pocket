@@ -23,7 +23,7 @@ struct RemoteLoginCode: Hashable {
 /// Remote control: the computers of an Agents Anywhere account and the agent sessions on them.
 /// The phone is one more client of that account's server (the cloud one or the user's own); it
 /// keeps the account's list here and follows it over one WebSocket while the app is in front,
-/// and off screen for as long as a session the phone answers for is at work or waits (no push
+/// and off screen through completion of work or requests the phone answers for (no push
 /// service is involved, as with the phone's own sessions: the app has to be alive to hear).
 /// Nothing happens, and nothing shows, until the user signs in.
 ///
@@ -79,6 +79,7 @@ final class RemoteStore {
 
     @ObservationIgnored private(set) var client: RemoteClient?
     @ObservationIgnored private var follow: Task<Void, Never>?
+    @ObservationIgnored private var followingForActivity = false
     /// The sessions that have been opened (`SessionKeeper`, as for local conversations): opened
     /// again, one shows at once what it held and only has to catch up.
     @ObservationIgnored private let kept = SessionKeeper<RemoteSessionModel>()
@@ -241,6 +242,7 @@ final class RemoteStore {
     private func clear() {
         follow?.cancel()
         follow = nil
+        followingForActivity = false
         kept.clear()
         client = nil
         account = nil
@@ -261,16 +263,29 @@ final class RemoteStore {
     // MARK: Following the list
 
     /// The app came to the front or left it. Conversations are only followed in front; the list
-    /// goes on off screen while a followed session has something to report.
+    /// goes on off screen while a followed session has something to report or may resume.
     private func setInFront(_ front: Bool) {
         inFront = front
         if front { startFollowing() } else { settleFollowing() }
         kept.setInFront(front)
     }
 
+    /// Once an activity sees remote work, leave the dashboard open through its idle debounce.
+    func keepFollowingForActivity() {
+        guard !followingForActivity, !attention.isEmpty else { return }
+        followingForActivity = true
+        startFollowing()
+    }
+
+    func releaseFollowingForActivity() {
+        guard followingForActivity else { return }
+        followingForActivity = false
+        settleFollowing()
+    }
+
     /// Off screen with nothing left to report: the connection goes until the app is back.
     private func settleFollowing() {
-        guard !inFront, attention.isEmpty, follow != nil else { return }
+        guard !inFront, !followingForActivity, attention.isEmpty, follow != nil else { return }
         follow?.cancel()
         follow = nil
         connected = false
