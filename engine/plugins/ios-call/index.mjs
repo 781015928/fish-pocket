@@ -2,22 +2,20 @@
 // (Volcengine streaming recognition and synthesis, on the user's own key); the engine only
 // needs to know that a session is on a call, so the model answers the way a call needs.
 //
-//   POST /api/ios-call/state  { sessionId, callId, active }          → { ok: true, leaseId? }
-//   POST /api/ios-call/said   { sessionId, leaseId, requestId, text } → { ok: true }
+//   POST /api/ios-call/state  { sessionId, active }  → { ok: true }
 //
-// While a session is on a call, each turn's first step gets one note for the model, recorded
-// like the time context: a user message of its own source kind, which the app's timeline never
-// shows. The app renews the call every `RENEW_MS` and ends it on hang-up; a call the app stopped
-// renewing (a crash, a lost connection) lapses after `LEASE_MS`, so no later turn is told it is
-// on a call that is over. The idle reminder is bound to the lease and to the request id
-// reserved for the user's spoken reply. The app waits for the report before sending that reply.
-import { randomUUID } from 'node:crypto';
+// When a session goes on a call, the next turn gets one note for the model, recorded like the
+// time context: a user message of its own source kind, which the app's timeline never shows. It
+// stays in the history, so later turns of the same call get nothing new; only when it is no
+// longer in what the model sees (condensed away) is it added again. The first turn after the call
+// gets a one-line note that the call is over. The app renews the call every `RENEW_MS` and ends
+// it on hang-up; a call the app stopped renewing (a crash, a lost connection) lapses after
+// `LEASE_MS`, so no later turn is told it is on a call that is over.
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 
 export const ROUTE = '/api/ios-call';
 /** The source kind of the note: the app's timeline shows only `user` messages. */
 export const SOURCE = 'voice-call';
-const SAID_SOURCE = 'voice-call-said';
 /** How long a call stays on without word from the app; the app renews it every 30 s. */
 export const LEASE_MS = 90_000;
 
@@ -33,52 +31,55 @@ export const NOTE = 'The user is talking with you on a live voice call. Their wo
   + 'Ending the call is your job. When the user says goodbye or asks you to hang up, finish any work '
   + 'they asked for, then write a short spoken goodbye, and after it, in the same answer, call bash with '
   + 'the command `end-call` (no arguments). Both are needed: a goodbye alone leaves the line open, and '
-  + '`end-call` alone hangs up without a word. The call ends once your goodbye has been heard.';
+  + '`end-call` alone hangs up without a word. The call ends once your goodbye has been heard. '
+  + 'Do not send voice messages during the call.';
 
-/** Session id → the active call's lease and reminder reports. */
+/** The first turn after a call: its note above no longer holds. */
+export const ENDED = 'The voice call is over. Your replies are read as text again.';
+
+/** Session id → the time its call lapses. */
 const calls = new Map();
-
-function currentCall(sessionId, now = Date.now()) {
-  const call = calls.get(sessionId);
-  if (call && call.until > now) return call;
-  calls.delete(sessionId);
-}
 
 /** Whether `sessionId` is on a call at `now`. A lapsed call is forgotten. */
 export function onCall(sessionId, now = Date.now()) {
-  return currentCall(sessionId, now) !== undefined;
+  const until = calls.get(sessionId);
+  if (until === undefined) return false;
+  if (until > now) return true;
+  calls.delete(sessionId);
+  return false;
 }
 
 /** Start or renew (`active`) or end a session's call. */
-export function setCall(sessionId, callId, active, now = Date.now()) {
-  const current = currentCall(sessionId, now);
-  if (!active) {
-    if (current?.callId === callId) calls.delete(sessionId);
-    return;
-  }
-  // A redial or a renewal after expiry starts a fresh lease, with no remembered speech.
-  const call = current?.callId === callId ? current : { callId, leaseId: randomUUID(), reminders: new Map() };
-  call.until = now + LEASE_MS;
-  calls.set(sessionId, call);
-  return call.leaseId;
+export function setCall(sessionId, active, now = Date.now()) {
+  if (active) calls.set(sessionId, now + LEASE_MS);
+  else calls.delete(sessionId);
 }
 
-/** The note as a message of its own source kind. */
-export function noteMessage() {
-  return createUserMessage({
-    content: [{ type: 'text', text: NOTE }],
-    source: { kind: SOURCE, form: 'snapshot', sections: [{ name: SOURCE, text: NOTE }] },
-  });
-}
-
-function reminderMessage(question) {
-  const text = 'During a pause on this call, the app played this reminder aloud in your voice:\n'
-    + `“${question}”\nThe user may be answering it in their next message.`;
+/** A note as a message of its own source kind. */
+export function noteMessage(text = NOTE) {
   return createUserMessage({
     content: [{ type: 'text', text }],
-    source: { kind: SAID_SOURCE, form: 'snapshot', sections: [{ name: SAID_SOURCE, text }] },
+    source: { kind: SOURCE, form: 'snapshot', sections: [{ name: SOURCE, text }] },
   });
 }
+
+/**
+ * The text of the latest call note the model still sees in `session`, or undefined when there
+ * is none (never added, condensed away, or a session that cannot say, which then gets the note
+ * every turn as before).
+ */
+export function latestNote(session) {
+  if (typeof session?.deriveMessages !== 'function') return undefined;
+  const messages = session.deriveMessages();
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message?.source?.kind === SOURCE) return message.content?.find((block) => block.type === 'text')?.text;
+  }
+  return undefined;
+}
+
+/** Sessions told about a call that has not been told it is over. */
+const told = new Set();
 
 const json = (value, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
@@ -95,51 +96,30 @@ export default class IosCall {
         let body;
         try { body = await request.json(); } catch { body = undefined; }
         const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
-        const callId = typeof body?.callId === 'string' ? body.callId.trim() : '';
-        if (!sessionId || !callId || typeof body?.active !== 'boolean') {
-          return json({ error: { kind: 'invalid', message: 'expected { sessionId, callId, active }' } }, 400);
+        if (!sessionId || typeof body?.active !== 'boolean') {
+          return json({ error: { kind: 'invalid', message: 'expected { sessionId, active }' } }, 400);
         }
-        const leaseId = setCall(sessionId, callId, body.active);
-        return json({ ok: true, leaseId });
+        setCall(sessionId, body.active);
+        return json({ ok: true });
       },
     }), 'ios-call: state');
 
-    ctx.effect(() => ctx.connection.fetch.register({
-      path: `${ROUTE}/said`,
-      methods: ['POST'],
-      requestBody: 'buffered',
-      fetch: async (request) => {
-        let body;
-        try { body = await request.json(); } catch { body = undefined; }
-        const { sessionId, leaseId, requestId, text } = body ?? {};
-        if (![sessionId, leaseId, requestId, text].every((value) => typeof value === 'string' && value.trim()) || text.length > 500) {
-          return json({ error: { kind: 'invalid', message: 'expected { sessionId, leaseId, requestId, text }' } }, 400);
-        }
-        const call = currentCall(sessionId);
-        if (call?.leaseId === leaseId && !call.reminders.has(requestId)) call.reminders.set(requestId, text);
-        return json({ ok: true });
-      },
-    }), 'ios-call: said');
-
-    // Only a turn's first step, and only one that brings new messages: the note is in the
-    // history from then on, and a retry (no messages) already has it.
+    // Only a turn's first step, and only one that brings new messages: a retry (no messages)
+    // already has what its first attempt added.
     ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
       const decision = await next();
       if (decision.kind === 'reject' || signal?.aborted || step !== 1 || decision.messages.length === 0) return decision;
-      const call = currentCall(agent.session.id);
-      if (!call) return decision;
-      const messages = decision.messages.flatMap((message) => {
-        if (message.source.kind !== 'user') return [message];
-        const requestId = message.source.rpcId;
-        const spoken = call.reminders.get(requestId);
-        if (!spoken) return [message];
-        // Remember consumption until this lease ends, including if the report is delivered again.
-        call.reminders.set(requestId, null);
-        return [reminderMessage(spoken), message];
-      });
-      return { ...decision, messages: [...messages, noteMessage()] };
+      const session = agent.session;
+      let text;
+      if (onCall(session.id)) {
+        told.add(session.id);
+        if (latestNote(session) !== NOTE) text = NOTE;
+      } else if (told.delete(session.id) && latestNote(session) === NOTE) {
+        text = ENDED;
+      }
+      return text === undefined ? decision : { ...decision, messages: [...decision.messages, noteMessage(text)] };
     });
 
-    ctx.effect(() => () => calls.clear(), 'ios-call: calls');
+    ctx.effect(() => () => { calls.clear(); told.clear(); }, 'ios-call: calls');
   }
 }
