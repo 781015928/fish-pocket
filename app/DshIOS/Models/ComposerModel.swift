@@ -468,31 +468,21 @@ final class ComposerModel {
 
     /// Send a written question at once (询问 AI). Whatever the reader had typed or attached in
     /// this conversation stays in the input; a refused question comes back there to send again.
-    /// The returned task ends when the engine accepts the prompt or the send fails.
-    @discardableResult
-    func send(prompt: String, voiceCallId: String? = nil,
-              idleReminder: (requestId: String, report: Task<Bool, Never>)? = nil,
-              after previous: Task<Void, Never>? = nil) -> Task<Void, Never> {
+    func send(prompt: String) {
         let draft = text, kept = attachments
         attachments = []
-        let submission = sendMessage(prompt, quotes: [], steer: false, running: session?.running ?? false,
-                                     voiceCallId: voiceCallId, idleReminder: idleReminder, after: previous)
+        sendMessage(prompt, quotes: [], steer: false, running: session?.running ?? false)
         text = draft
         attachments = kept
-        return submission
     }
 
     /// Quotes keep their own place in the draft and join the text only here, the way the web
     /// serializes its quote nodes: what the echo shows is what the engine receives.
-    @discardableResult
-    private func sendMessage(_ draft: String, quotes sentQuotes: [String], steer: Bool, running: Bool,
-                             voiceCallId: String? = nil,
-                             idleReminder: (requestId: String, report: Task<Bool, Never>)? = nil,
-                             after previous: Task<Void, Never>? = nil) -> Task<Void, Never> {
+    private func sendMessage(_ draft: String, quotes sentQuotes: [String], steer: Bool, running: Bool) {
         let trimmed = MessageQuotes.compose(quotes: sentQuotes, text: expandMentions(draft))
         let shown = MessageQuotes.compose(quotes: sentQuotes, text: draft)
         let sent = attachments
-        let requestId = idleReminder?.requestId ?? UUID().uuidString.lowercased()
+        let requestId = UUID().uuidString.lowercased()
         let stored = sent.compactMap(\.stored)
         let submission = PendingSubmission(
             id: requestId, text: shown, attachments: sent.map(\.name),
@@ -521,28 +511,18 @@ final class ComposerModel {
         // empty list written over an empty one redraws everything that reads it.
         if !attachments.isEmpty { attachments = [] }
         if !sentQuotes.isEmpty { quotes = [] }
-        return Task {
+        Task {
             do {
                 guard let session else { throw CancellationError() }
                 var content = try Self.content(for: sent)
                 if !trimmed.isEmpty { content.append(["type": "text", "text": .string(trimmed)]) }
-                await previous?.value
-                // A quick answer can arrive while the app's question is still being reported.
-                if let idleReminder, !(await idleReminder.report.value) {
-                    if let voiceCallId { try CallCenter.shared.checkActive(callId: voiceCallId) }
-                    throw EngineError(code: nil, message: String(localized: "请求已取消或连接已断开，请重试。"), detail: .null)
-                }
-                try await session.prompt(content: content, steer: steer, requestId: requestId, voiceCallId: voiceCallId)
+                try await session.prompt(content: content, steer: steer, requestId: requestId)
                 ShareSuggestions.didSend(in: sessionId, app: app)
                 mentions = [:]
                 // The Host has the bytes now: the private copies are done with.
                 for attachment in sent { attachment.removeCopy() }
                 // A safety net: the message or its queue row normally retires the echo first.
-                Task {
-                    try? await Task.sleep(for: .seconds(30))
-                    retire(requestId)
-                }
-            } catch is CancellationError where voiceCallId != nil {
+                try? await Task.sleep(for: .seconds(30))
                 retire(requestId)
             } catch {
                 retire(requestId)

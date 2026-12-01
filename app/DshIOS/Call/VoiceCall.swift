@@ -66,10 +66,6 @@ final class CallCenter {
 
     var active: Bool { call.map { !$0.ended } ?? false }
 
-    func checkActive(callId: String) throws {
-        guard active, call?.callId == callId else { throw CancellationError() }
-    }
-
     /// Call `sessionId`. Another call ends first; calling the same conversation again opens it.
     func start(sessionId: String, botId: String?, title: String, app: AppModel) {
         if let call, call.sessionId == sessionId, !call.ended {
@@ -199,7 +195,6 @@ final class VoiceCall {
     let botId: String?
     let title: String
     let levels = CallLevels()
-    fileprivate let callId = UUID().uuidString.lowercased()
 
     private(set) var phase = Phase.connecting {
         didSet {
@@ -224,6 +219,8 @@ final class VoiceCall {
     /// Nobody has talked for a while: the call ends at this moment unless the user speaks or
     /// says to go on.
     private(set) var idleDeadline: Date?
+    /// She has asked whether anyone is there; once she is done asking, the wait for an answer starts.
+    @ObservationIgnored private var askedIfThere = false
 
     @ObservationIgnored let app: AppModel
     @ObservationIgnored private var session: SessionModel?
@@ -231,9 +228,6 @@ final class VoiceCall {
     @ObservationIgnored private var recognizer: CallRecognizer?
     @ObservationIgnored private var synthesizer: CallSynthesizer?
     @ObservationIgnored private var renewal: Task<Void, Never>?
-    @ObservationIgnored private var leaseId: String?
-    // Send state changes in order across calls, including a hang-up followed by an immediate redial.
-    private static var lastStateReport: Task<Void, Never>?
     @ObservationIgnored private var reconnectNotice: Task<Void, Never>?
     @ObservationIgnored private var noticeExpiry: Task<Void, Never>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
@@ -248,8 +242,6 @@ final class VoiceCall {
 
     /// A message went out; its turn has not started yet.
     @ObservationIgnored private var armed = false
-    /// The last spoken sentence still going into the engine.
-    @ObservationIgnored private var lastSubmission: Task<Void, Never>?
     /// The turn answering the last message is running: its text is spoken.
     @ObservationIgnored private var inTurn = false
     /// The reply being spoken (`CallSynthesizer`), and whether all of it has been made.
@@ -261,8 +253,6 @@ final class VoiceCall {
     /// The conversation so far, for recognition's context.
     @ObservationIgnored private var lastUserText = ""
     @ObservationIgnored private var replyText = ""
-    @ObservationIgnored private var idleQuestion: String?
-    @ObservationIgnored private var idleReminder: (requestId: String, report: Task<Bool, Never>)?
     @ObservationIgnored private var speakable = SpeakableStream()
     /// The model asked to hang up (`end-call`).
     @ObservationIgnored private var farewell = CallFarewell()
@@ -282,7 +272,6 @@ final class VoiceCall {
     // MARK: Start and end
 
     func start() async {
-        guard !ended else { return }
         guard let credential = VolcSpeech.shared.credential else {
             fail(CallError.noKey.localizedDescription)
             return
@@ -318,12 +307,6 @@ final class VoiceCall {
         audio.onInputLevel = { [weak self] value in Task { @MainActor in self?.levels.input = value } }
         audio.onOutputLevel = { [weak self] value in Task { @MainActor in self?.levels.output = value } }
         audio.onPlayed = { [weak self] tag in Task { @MainActor in self?.played(tag) } }
-        audio.onReminderStarted = { [weak self] id in
-            Task { @MainActor in
-                guard let self, !self.ended, self.reply == id else { return }
-                self.recordIdleQuestion()
-            }
-        }
         audio.onRoute = { [weak self] speaker, external in
             Task { @MainActor in
                 self?.speaker = speaker
@@ -422,9 +405,6 @@ final class VoiceCall {
         watchdog?.cancel()
         idleWatch?.cancel()
         idleDeadline = nil
-        idleQuestion = nil
-        idleReminder?.report.cancel()
-        idleReminder = nil
         if let session {
             session.callListener = nil
             app.localSessions.release(session.sessionId)
@@ -543,11 +523,6 @@ final class VoiceCall {
     /// 继续通话: the user is there after all.
     func keepTalking() {
         Haptics.select()
-        // Her question stops if it is still being asked.
-        if phase == .speaking, !inTurn, !armed {
-            stopSpeaking()
-            phase = .listening
-        }
         stillHere()
     }
 
@@ -555,7 +530,8 @@ final class VoiceCall {
 
     /// Volcengine bills recognition by the sound sent to it, so a call left open bills all night
     /// whether anyone talks or not. After this long with nothing heard from the user while she is
-    /// neither working on an answer nor speaking, she asks whether anyone is there.
+    /// neither working on an answer nor speaking, she asks whether anyone is there, in her own words
+    /// (a turn the engine starts for it), and the call ends if nobody answers.
     private static var idleLimit: TimeInterval {
         #if DEBUG
         // `-dshCallIdle 10`: ask after ten seconds, to try it.
@@ -596,27 +572,26 @@ final class VoiceCall {
             lastActivity = now
             return
         }
+        // She has asked and is done asking: the answer has this long to come.
+        if askedIfThere {
+            log("asked: waiting for an answer")
+            idleDeadline = now.addingTimeInterval(Self.idleGrace)
+            Haptics.warning()
+            return
+        }
         guard now.timeIntervalSince(lastActivity) >= Self.idleLimit else { return }
         log("nobody talked for \(Int(Self.idleLimit)) s: asking")
-        idleDeadline = now.addingTimeInterval(Self.idleGrace)
-        Haptics.warning()
-        // Synthesized locally, outside a conversation turn.
-        if let synthesizer, reply == nil, !inTurn, !armed {
-            let id = synthesizer.begin()
-            reply = id
-            replyMade = false
-            sentence = 0
-            unheard = [:]
-            let question = String(localized: "还在吗？没声音的话我先挂了")
-            idleQuestion = question
-            synthesizer.say(question, reply: id)
-            synthesizer.end(reply: id)
-        }
+        askedIfThere = true
+        // The engine wakes the model with a message the timeline does not show; its answer is
+        // spoken like any other.
+        post("idle", ["sessionId": sessionId])
+        expectAnswer()
     }
 
     /// The user spoke or touched the call: the quiet starts again from now.
     private func stillHere() {
         lastActivity = Date()
+        askedIfThere = false
         guard idleDeadline != nil else { return }
         log("someone is there: the call goes on")
         idleDeadline = nil
@@ -627,63 +602,30 @@ final class VoiceCall {
     /// Tell the engine this conversation is on a call, now and every 30 s: its plugin
     /// (`engine/plugins/ios-call`) gives each turn a note to answer briefly, aloud.
     private func renew() {
-        report(active: true)
         renewal = Task { [weak self] in
             while !Task.isCancelled {
+                self?.report(active: true)
                 try? await Task.sleep(for: .seconds(30))
-                guard !Task.isCancelled, let self else { return }
-                self.report(active: true)
             }
         }
     }
 
     private func report(active: Bool) {
-        let previous = Self.lastStateReport
+        post("state", ["sessionId": sessionId, "active": active])
+    }
+
+    /// `POST /api/ios-call/<path>` (`engine/plugins/ios-call`), without waiting for it.
+    private func post(_ path: String, _ body: [String: Any]) {
         let client = app.client
-        let body: JSON = ["sessionId": .string(sessionId), "callId": .string(callId), "active": .bool(active)]
-        Self.lastStateReport = Task { [weak self] in
-            await previous?.value
-            let response = await Self.post("state", body, client: client)
-            if active, let id = response?["leaseId"].string { self?.leaseId = id }
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        Task.detached {
+            var request = client.request(client.origin.appendingPathComponent("api/ios-call/\(path)"))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "content-type")
+            request.httpBody = data
+            request.timeoutInterval = 10
+            _ = try? await client.session.data(for: request)
         }
-    }
-
-    private static func post(_ path: String, _ body: JSON, client: EngineClient) async -> JSON? {
-        var request = client.request(client.origin.appendingPathComponent("api/ios-call/\(path)"))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.httpBody = try? JSONEncoder().encode(body)
-        request.timeoutInterval = 10
-        guard let (data, response) = try? await client.session.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return try? JSON.parse(data)
-    }
-
-    private func recordIdleQuestion() {
-        guard let question = idleQuestion else { return }
-        idleQuestion = nil
-        replyText = question
-        recognizer?.setContext(context())
-        guard let leaseId else { return }
-        let requestId = UUID().uuidString.lowercased()
-        let client = app.client
-        let body: JSON = ["sessionId": .string(sessionId), "leaseId": .string(leaseId),
-                          "requestId": .string(requestId), "text": .string(question)]
-        idleReminder = (requestId, Task { [weak self] in
-            // One retry with the same ID covers an unsent report or a lost acknowledgment.
-            for _ in 0..<2 {
-                guard let self, !self.ended, self.leaseId == leaseId, !Task.isCancelled else { return false }
-                if let confirmed = (await Self.post("said", body, client: client))?["ok"].bool {
-                    return confirmed
-                }
-            }
-            return false
-        })
-    }
-
-    private func recordIdleQuestionIfHeard() {
-        guard idleQuestion != nil, let reply, audio?.hasStartedReminder(reply) == true else { return }
-        recordIdleQuestion()
     }
 
     // MARK: Hearing the user
@@ -759,9 +701,8 @@ final class VoiceCall {
 
     private func stopSpeaking() {
         if let reply { synthesizer?.cancel(reply: reply) }
-        if audio?.flush(reminder: idleQuestion == nil ? nil : reply) == true { recordIdleQuestion() }
         reply = nil
-        idleQuestion = nil
+        audio?.flush()
         unheard = [:]
         levels.output = 0
     }
@@ -769,15 +710,17 @@ final class VoiceCall {
     private func deliver(_ text: String) {
         guard let session else { return }
         lastUserText = text
+        // Sent like a message typed into the conversation (its bubble shows at once); while the
+        // stopped turn winds down it waits in the queue.
+        session.composer.send(prompt: text)
+        expectAnswer()
+    }
+
+    /// A turn is on its way: she thinks until it starts, then speaks it.
+    private func expectAnswer() {
         replyText = ""
         armed = true
         phase = .thinking
-        // Show each sentence right away. Wait for the previous one to enter the engine before
-        // submitting the next, even if the previous one is waiting for the reminder report.
-        let reminder = idleReminder
-        idleReminder = nil
-        lastSubmission = session.composer.send(prompt: text, voiceCallId: callId,
-                                              idleReminder: reminder, after: lastSubmission)
         recognizer?.setContext(context())
         watchdog?.cancel()
         watchdog = Task { [weak self] in
@@ -841,7 +784,7 @@ final class VoiceCall {
             guard id == reply, let audio else { return }
             let tag = sentence
             unheard[tag, default: 0] += 1
-            audio.play(pcm, tag: tag, reminder: idleQuestion == nil ? nil : id)
+            audio.play(pcm, tag: tag)
             if phase != .speaking {
                 log("speaking")
                 phase = .speaking
@@ -860,17 +803,7 @@ final class VoiceCall {
             }
             show(.problem(String(localized: "语音合成出错：\(error.localizedDescription)")))
             if id == nil || id == reply {
-                let drainsReminder = idleQuestion != nil && unheard.values.contains { $0 > 0 }
-                recordIdleQuestionIfHeard()
-                // The failed synthesis can leave audio in the speaker queue. Keep tracking
-                // the reminder until that audio drains or the user cuts it off.
-                if !farewell.asked, drainsReminder, let reply {
-                    synthesizer?.cancel(reply: reply)
-                    replyMade = true
-                    return
-                }
                 reply = nil
-                idleQuestion = nil
                 // Nothing more of the goodbye will be heard.
                 if farewell.asked {
                     hangUpAfterGoodbye()
@@ -884,8 +817,6 @@ final class VoiceCall {
     private func played(_ tag: Int) {
         levels.lastSound = Date()
         guard reply != nil, let count = unheard[tag] else { return }
-        // Completion may reach the main actor before the reminder's start notification.
-        recordIdleQuestionIfHeard()
         unheard[tag] = max(count - 1, 0)
         if replyMade, unheard.values.allSatisfy({ $0 == 0 }) { doneSpeaking() }
     }
@@ -893,7 +824,6 @@ final class VoiceCall {
     private func doneSpeaking() {
         log("done speaking")
         reply = nil
-        idleQuestion = nil
         levels.output = 0
         if farewell.asked {
             hangUpAfterGoodbye()
